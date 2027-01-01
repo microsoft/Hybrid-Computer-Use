@@ -285,7 +285,18 @@ func (s *Service) axBatchRun(
 			s.rebindAfterWindowWait(context, action.wait, waitResult)
 			waitEntry["window_ref"] = context.WindowRef
 			trace.recordWindow(index, context.WindowRef)
-			if index < len(actions)-1 && actions[index+1].actionType != "wait" {
+			// A completed close and negative window wait can end the old
+			// segment. The next explicit activation has its own preflighted
+			// context and still validates the destination before input.
+			// Never use this exception for implicit input or an unrelated
+			// wait that leaves the old handle listed.
+			leavesClosedSegment := index > 0 && index+1 < len(actions) &&
+				actions[index-1].actionType == "close" &&
+				action.wait.window != "" && action.wait.gone &&
+				waitResult.StructuredContent["batch_window_unlisted"] == true &&
+				actions[index+1].actionType == "activate" &&
+				contexts[index+1].WindowHandle != context.WindowHandle
+			if index < len(actions)-1 && actions[index+1].actionType != "wait" && !leavesClosedSegment {
 				if stopped, changed := s.axBatchContinuityStop(context, actions, index, actionEvidence, obs); changed {
 					return stopped
 				}

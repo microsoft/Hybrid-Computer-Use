@@ -20,6 +20,9 @@ type axActivationBackend struct {
 	transitionAfterInput string
 	activationModal      *reportWindow
 	inputModal           *reportWindow
+	closeKeepsWindow     bool
+	closeInventoryIssue  bool
+	closed               bool
 }
 
 func (backend *axActivationBackend) snapshot(handle string) *ProviderSnapshot {
@@ -66,7 +69,11 @@ func (backend *axActivationBackend) ObserveApps(ProviderObserveAppsRequest) (Pro
 			ProcessGeneration: owner.ProcessGeneration, Active: window.active, InputTarget: true,
 		})
 	}
-	return ProviderAccessibilityResult{OK: true, Apps: apps}, nil
+	result := ProviderAccessibilityResult{OK: true, Apps: apps}
+	if backend.closed && backend.closeInventoryIssue {
+		result.InventoryIssues = []ProviderInventoryIssue{{App: "Editor", Reason: "inventory unavailable"}}
+	}
+	return result, nil
 }
 
 func (backend *axActivationBackend) Observe(request ProviderObserveRequest) (ProviderAccessibilityResult, error) {
@@ -123,6 +130,19 @@ func (backend *axActivationBackend) ActOnWindow(request ProviderWindowActionRequ
 			OK: false, Error: "activation failed before input",
 			Failure:  &ProviderFailure{Code: "input_failed", Phase: "emit", Subject: "window", FactsComplete: true},
 			Mutation: &ProviderMutationFacts{},
+		}, nil
+	}
+	if request.Action == "close" {
+		backend.closed = true
+		if !backend.closeKeepsWindow {
+			backend.windows = slices.DeleteFunc(backend.windows, func(window reportWindow) bool {
+				return window.handle == handle
+			})
+		}
+		return ProviderWindowResult{
+			OK: true, Snapshot: &ProviderSnapshot{WindowAbsent: true, ClosedWindowHandle: handle},
+			Mutation:       &ProviderMutationFacts{InputEventsEmitted: true, DesktopStateMutated: true},
+			ActionEvidence: &ProviderActionEvidence{InputEmitted: true, Route: "native_window_command"},
 		}, nil
 	}
 	if request.Action != "activate" {
@@ -539,4 +559,75 @@ func TestAXBatchActivationFinalWaitDoesNotInventWindowLifecycle(t *testing.T) {
 		t.Fatalf("wait report lost final window: %s", text)
 	}
 	axActivationEvidence(t, result, first.window, second.window)
+}
+
+func TestAXBatchCloseWaitThenActivate(t *testing.T) {
+	for _, crossApp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cross_app_%t", crossApp), func(t *testing.T) {
+			service, backend, first, second := axActivationService(t, crossApp)
+			result := service.callTool(contract.PublicToolAX, map[string]any{
+				"mode": "act", "observe": "tree", "actions": []any{
+					map[string]any{"type": "close", "ref": first.window},
+					map[string]any{"type": "wait", "window": "Report", "gone": true, "timeout_ms": 1.0},
+					map[string]any{"type": "activate", "ref": second.window},
+					map[string]any{"type": "click", "ref": second.button},
+				},
+			})
+			if result.IsError {
+				t.Fatalf("close/wait/explicit activation rejected: %s", ResultText(result))
+			}
+			want := []string{"close@" + reportMainHandle, "activate@" + reportOtherHandle, "click@" + reportOtherHandle}
+			if !slices.Equal(backend.deliveries, want) {
+				t.Fatalf("deliveries = %v, want %v", backend.deliveries, want)
+			}
+			axActivationEvidence(t, result, first.window, first.window, second.window, second.window)
+		})
+	}
+}
+
+func TestAXBatchCloseWaitActivationGuards(t *testing.T) {
+	for _, scenario := range []struct {
+		name                                                      string
+		waitTitle                                                 string
+		keepOld, incomplete, failActivation, implicit, sameTarget bool
+	}{
+		{name: "old_handle_still_listed", waitTitle: "Unrelated", keepOld: true},
+		{name: "incomplete_inventory", waitTitle: "Report", incomplete: true},
+		{name: "wait_timeout", waitTitle: "Notes"},
+		{name: "implicit_input", waitTitle: "Report", implicit: true},
+		{name: "activation_of_closed_window", waitTitle: "Report", sameTarget: true},
+		{name: "activation_failed", waitTitle: "Report", failActivation: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			service, backend, first, second := axActivationService(t, true)
+			backend.closeKeepsWindow = scenario.keepOld
+			backend.closeInventoryIssue = scenario.incomplete
+			if scenario.failActivation {
+				backend.failActivate = reportOtherHandle
+			}
+			next := map[string]any{"type": "activate", "ref": second.window}
+			if scenario.implicit {
+				next = map[string]any{"type": "keypress", "keys": []any{"ENTER"}}
+			} else if scenario.sameTarget {
+				next = map[string]any{"type": "activate", "ref": first.window}
+			}
+			actions := []any{
+				map[string]any{"type": "close", "ref": first.window},
+				map[string]any{"type": "wait", "window": scenario.waitTitle, "gone": true, "timeout_ms": 1.0},
+				next,
+				map[string]any{"type": "keypress", "keys": []any{"ENTER"}},
+			}
+			result := service.callTool(contract.PublicToolAX, map[string]any{"mode": "act", "observe": "tree", "actions": actions})
+			if !result.IsError {
+				t.Fatalf("unsafe continuation accepted: %s", ResultText(result))
+			}
+			want := []string{"close@" + reportMainHandle}
+			if scenario.failActivation {
+				want = append(want, "activate@"+reportOtherHandle)
+			}
+			if !slices.Equal(backend.deliveries, want) {
+				t.Fatalf("deliveries = %v, want %v", backend.deliveries, want)
+			}
+		})
+	}
 }

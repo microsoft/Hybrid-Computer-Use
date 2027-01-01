@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"github.com/microsoft/Hybrid-Computer-Use/computer-use/internal/contract"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,16 @@ func (s *Service) waitForDesktopWindow(context *AXBatchContext, wait *axWait) To
 			result := axAssertionResult(text, false, "pass", attempts, 0)
 			if len(matched) == 1 {
 				result.StructuredContent["wait_window_ref"] = matched[0].ref
+			}
+			// A successful negative title wait used a complete inventory.
+			// Record whether the batch's old handle was also unlisted, so an
+			// explicit activation can leave a closed segment without treating
+			// a title match alone as proof of exact-window closure.
+			if wait.gone && context != nil && context.WindowHandle != "" {
+				result.StructuredContent["batch_window_unlisted"] = !slices.ContainsFunc(
+					inventory.windows, func(window axDesktopWindow) bool {
+						return window.handle == context.WindowHandle
+					})
 			}
 			return result
 		}
